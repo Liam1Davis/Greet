@@ -125,8 +125,7 @@ assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /Admin Mode
 assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /id="btn-admin"/);
 assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /Make this message private \(for Tracey only\)/);
 assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /privacy-choice/);
-assert.match(app, /add it as a public message/);
-assert.match(app, /go back and make it private/);
+assert.doesNotMatch(app, /add it as a public message/);
 assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /Set a PIN so you or Tracey can unlock it/);
 assert.match(fs.readFileSync(path.join(root, "index.html"), "utf8"), /Enter 4-digit PIN or Master Passcode to listen/);
 assert.match(app, /Private message for Tracey — from/);
