@@ -71,14 +71,29 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-/* Desktop: focus the field. Touch: leave it unfocused, because phones only raise the
-   keyboard on a real tap and a code-focused field shows the Paste/AutoFill menu instead. */
+/* iOS only raises the keyboard for focus that happens inside the tap itself, and a dialog
+   that has just opened does not count. So on touch devices we focus a throwaway input
+   during the tap (keyboard appears), then move focus to the real field once the dialog is open. */
+let keyboardPrimer = null;
+function primeKeyboard() {
+  if (!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches)) return;
+  if (keyboardPrimer) keyboardPrimer.remove();
+  keyboardPrimer = document.createElement("input");
+  keyboardPrimer.type = "text";
+  keyboardPrimer.setAttribute("aria-hidden", "true");
+  keyboardPrimer.tabIndex = -1;
+  keyboardPrimer.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;border:0;padding:0;";
+  document.body.append(keyboardPrimer);
+  keyboardPrimer.focus({ preventScroll: true });
+}
+
 function focusFieldOnOpen(field) {
-  if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) {
-    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
-    return;
-  }
   field.focus({ preventScroll: true });
+  if (keyboardPrimer) {
+    const primer = keyboardPrimer;
+    keyboardPrimer = null;
+    setTimeout(() => primer.remove(), 300);
+  }
 }
 
 function formatTime(seconds) {
@@ -914,6 +929,7 @@ function resetMsgDialog() {
 }
 
 function openMessageDialog() {
+  primeKeyboard();
   if (!hasMessageDraft()) resetMsgDialog();
   else {
     buildFontGrid();
@@ -1617,6 +1633,7 @@ voiceForm.addEventListener("submit", async (e) => {
 });
 
 function openVoiceDialog() {
+  primeKeyboard();
   if (!hasVoiceDraft()) {
     voiceForm.reset();
     setError(voiceName, voiceNameError, "");
