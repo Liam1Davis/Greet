@@ -1379,6 +1379,7 @@ function resetRecorder() {
   clearInterval(rec.timerId);
   rec.timerId = null;
   rec.capturing = false;
+  rec.starting = false;
   if (rec.recorder && rec.recorder.state !== "inactive") {
     try {
       rec.recorder.stop();
@@ -1399,16 +1400,20 @@ function resetRecorder() {
 
 async function startRecording() {
   setError(null, voiceError, "");
-  if (rec.capturing) return;
+  if (rec.capturing || rec.starting) return;
+  rec.starting = true;
+  recStart.disabled = true;
   if (!liveMicStream()) setRecorderUi({ status: "Starting…" });
   let stream;
   try {
     stream = await prepareMicrophone();
   } catch (err) {
+    rec.starting = false;
     setError(null, voiceError, microphoneErrorMessage(err));
     setRecorderUi({ status: "Microphone not ready" });
     return;
   }
+  rec.starting = false;
   if (!stream) {
     setError(null, voiceError, "We couldn’t start recording. Please check your microphone and try again.");
     setRecorderUi({ status: "Microphone not ready" });
@@ -1426,7 +1431,13 @@ async function startRecording() {
   recTimer.textContent = "00:00";
   setRecorderUi({ status: "Recording… speak now", recording: true });
 
+  clearInterval(rec.timerId);
   rec.timerId = setInterval(() => {
+    if (!rec.capturing) {
+      clearInterval(rec.timerId);
+      rec.timerId = null;
+      return;
+    }
     const elapsed = (Date.now() - rec.startedAt) / 1000;
     recTimer.textContent = formatTime(elapsed);
     if (elapsed >= MAX_RECORD_SECONDS) {
