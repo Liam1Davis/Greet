@@ -1316,6 +1316,40 @@ function encodeWav(floatBuf, srcRate) {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
+/** Compress to mono MP3 (about 0.5 MB per minute). Falls back to WAV if the encoder is unavailable. */
+function encodeMp3(floatBuf, srcRate) {
+  const lib = window.lamejs;
+  if (!lib || !lib.Mp3Encoder) return null;
+  const dstRate = 22050;
+  const samples = downsample(floatBuf, srcRate, dstRate);
+  const pcm = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const encoder = new lib.Mp3Encoder(1, dstRate, 64);
+  const parts = [];
+  const block = 1152 * 10;
+  for (let i = 0; i < pcm.length; i += block) {
+    const chunk = encoder.encodeBuffer(pcm.subarray(i, i + block));
+    if (chunk.length) parts.push(chunk);
+  }
+  const tail = encoder.flush();
+  if (tail.length) parts.push(tail);
+  const blob = new Blob(parts, { type: "audio/mpeg" });
+  return blob.size ? blob : null;
+}
+
+function encodeRecording(floatBuf, srcRate) {
+  try {
+    const mp3 = encodeMp3(floatBuf, srcRate);
+    if (mp3) return mp3;
+  } catch (err) {
+    console.error("MP3 encoding failed, using WAV", err);
+  }
+  return encodeWav(floatBuf, srcRate);
+}
+
 function waitForTrackLive(stream) {
   const track = stream.getAudioTracks()[0];
   if (!track || track.readyState !== "live" || !track.muted) return Promise.resolve();
@@ -1464,7 +1498,7 @@ function finishRecording() {
   merged = flattenOpeningDip(merged, rate);
   merged = peakNormalize(merged);
   rec.duration = Math.max(1, Math.round(merged.length / rate));
-  rec.blob = encodeWav(merged, rate);
+  rec.blob = encodeRecording(merged, rate);
   if (rec.blob.size > MAX_UPLOAD_BYTES) {
     rec.blob = null;
     setRecorderUi({ status: "Recording too large" });
