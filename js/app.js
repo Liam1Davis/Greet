@@ -71,6 +71,16 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
+/* Desktop: focus the field. Touch: leave it unfocused, because phones only raise the
+   keyboard on a real tap and a code-focused field shows the Paste/AutoFill menu instead. */
+function focusFieldOnOpen(field) {
+  if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) {
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+    return;
+  }
+  field.focus({ preventScroll: true });
+}
+
 function formatTime(seconds) {
   const s = Math.max(0, Math.round(seconds || 0));
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
@@ -912,7 +922,7 @@ function openMessageDialog() {
     updateLivePreview();
   }
   msgDialog.showModal();
-  (msgState.step === 1 ? msgName : msgText).focus({ preventScroll: true });
+  focusFieldOnOpen(msgState.step === 1 ? msgName : msgText);
 }
 
 /* Source choice toggles the library */
@@ -1620,7 +1630,7 @@ function openVoiceDialog() {
   $(".recorder__status").hidden = !supported;
   $(".recorder__bars").hidden = !supported;
   voiceDialog.showModal();
-  voiceName.focus({ preventScroll: true });
+  focusFieldOnOpen(voiceName);
   if (supported && !rec.blob) {
     setRecorderUi({ status: "Getting the microphone ready…" });
     prepareMicrophone()
