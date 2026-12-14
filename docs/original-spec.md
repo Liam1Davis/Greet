@@ -1,3 +1,5 @@
+> Original Cursor prompt used to start this project. Kept for reference only. Parts of it are out of date: the live card stores messages in Supabase, not in browser localStorage. See README.md for how the card works now.
+
 Below is a ready-to-paste Cursor prompt. It specifies the full interactive leaving-card website, including the A4 book-style layout, handwriting-style comments, voice messages, predefined message library, and final floral page.
 
 ***

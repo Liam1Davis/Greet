@@ -1,4 +1,5 @@
 -- Private voice notes for Tracey’s Leaving Card.
+-- After running this file on its own, run supabase/security-hardening.sql too.
 -- Safe to re-run. Does not delete messages or voice files.
 --
 -- After this script:
@@ -7,7 +8,8 @@
 --   3. Visitors see a lock. Playback calls unlock_voice_message(message_id, provided_pin).
 --   4. Admin (a signed-in Supabase Auth user) can play and delete without the PIN.
 --
--- Optional master passcode. Choose your own. Do not commit the passphrase.
+-- Optional master passcode. Choose your own, at least 10 characters (shorter
+-- ones are ignored by security-hardening.sql). Do not commit the passphrase.
 -- Run this once in the SQL Editor (crypt/gen_salt come from pgcrypto):
 --
 --   insert into public.card_secrets (id, master_pin_hash)
