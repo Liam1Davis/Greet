@@ -1,0 +1,8 @@
+# Archive exports and local files
+*.zip
+js/archive-data.js
+.DS_Store
+Thumbs.db
+node_modules/
+.env
+.env.*

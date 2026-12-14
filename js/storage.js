@@ -27,7 +27,14 @@ class StorageError extends Error {
 
 function uid() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  // The database stores ids as UUIDs, so the fallback must be a real v4 UUID.
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function archivePayload() {
@@ -123,6 +130,23 @@ function extForMime(mime) {
   return "webm";
 }
 
+/**
+ * Returns the session only when the signed-in account is listed in
+ * public.card_admins. Any other signed-in account is treated as a visitor.
+ */
+async function adminOnly(session) {
+  if (!session) return null;
+  const { data, error } = await getClient().rpc("is_card_admin");
+  if (error) {
+    const detail = String(error.message || "");
+    if (/is_card_admin|could not find the function|schema cache|does not exist/i.test(detail)) {
+      console.warn("Admin check is not set up yet. Run supabase/security-hardening.sql.");
+    }
+    return null;
+  }
+  return data === true ? session : null;
+}
+
 const CardStore = {
   isArchive() {
     return Boolean(archivePayload());
@@ -170,20 +194,15 @@ const CardStore = {
     if (!ALLOWED_FONTS.includes(font)) {
       throw new StorageError("Please choose one of the six handwriting styles.");
     }
-    const { data, error } = await getClient()
-      .from("messages")
-      .insert({
-        type: "text",
-        name: trimmedName,
-        text: trimmedText,
-        font,
-      })
-      .select("id, type, name, text, font, duration, mime_type, audio_path, created_at")
-      .single();
-    if (error || !data) {
+    // Visitors cannot read the messages table directly, so the row is not read
+    // back after insert. The id is created here and the server sets created_at.
+    const db = getClient();
+    const row = { id: uid(), type: "text", name: trimmedName, text: trimmedText, font };
+    const { error } = await db.from("messages").insert(row);
+    if (error) {
       throw new StorageError(apiMessage(error, "Your message was not saved to the shared card."), error);
     }
-    return rowToMessage(data);
+    return rowToMessage({ ...row, duration: null, mime_type: null, audio_path: null, created_at: new Date().toISOString() });
   },
 
   async addVoice({ name, blob, duration, isPrivate = false, pin = "" }) {
@@ -207,7 +226,11 @@ const CardStore = {
 
     const id = uid();
     const mimeType = blob.type || "audio/webm";
-    const audioPath = `${isPrivate ? "private/" : ""}${id}.${extForMime(mimeType)}`;
+    // Private files get their own random name, so the path cannot be worked
+    // out from the message id that every visitor can see.
+    const audioPath = isPrivate
+      ? `private/${uid()}.${extForMime(mimeType)}`
+      : `${id}.${extForMime(mimeType)}`;
     const db = getClient();
 
     const uploaded = await db.storage.from(BUCKET).upload(audioPath, blob, {
@@ -247,22 +270,19 @@ const CardStore = {
       });
     }
 
-    const inserted = await db
-      .from("messages")
-      .insert({
-        id,
-        type: "voice",
-        name: trimmedName,
-        text: null,
-        font: null,
-        duration: seconds,
-        mime_type: mimeType,
-        audio_path: audioPath,
-      })
-      .select(LEGACY_COLUMNS)
-      .single();
+    const voiceRow = {
+      id,
+      type: "voice",
+      name: trimmedName,
+      text: null,
+      font: null,
+      duration: seconds,
+      mime_type: mimeType,
+      audio_path: audioPath,
+    };
+    const inserted = await db.from("messages").insert(voiceRow);
 
-    if (inserted.error || !inserted.data) {
+    if (inserted.error) {
       throw new StorageError(
         apiMessage(
           inserted.error,
@@ -271,7 +291,7 @@ const CardStore = {
         inserted.error,
       );
     }
-    return rowToMessage(inserted.data);
+    return rowToMessage({ ...voiceRow, created_at: new Date().toISOString() });
   },
 
   async unlockVoice(messageId, pin) {
@@ -327,12 +347,17 @@ const CardStore = {
   async getSession() {
     if (archivePayload() || !readConfig()) return null;
     const { data } = await getClient().auth.getSession();
-    return (data && data.session) || null;
+    return adminOnly((data && data.session) || null);
   },
 
   onAuthChange(handler) {
     if (archivePayload() || !readConfig()) return { data: { subscription: { unsubscribe() {} } } };
-    return getClient().auth.onAuthStateChange((_event, session) => handler(session));
+    return getClient().auth.onAuthStateChange((_event, session) => {
+      // Supabase warns against awaiting other calls inside this callback.
+      setTimeout(() => {
+        adminOnly(session).then(handler, () => handler(null));
+      }, 0);
+    });
   },
 
   async signIn(email, password) {
@@ -340,7 +365,12 @@ const CardStore = {
     if (error || !data || !data.session) {
       throw new StorageError(apiMessage(error, "Sign-in failed. Check the email and password."), error);
     }
-    return data.session;
+    const admin = await adminOnly(data.session);
+    if (!admin) {
+      await getClient().auth.signOut();
+      throw new StorageError("This account is not a card Admin. Add it to public.card_admins in the Supabase SQL Editor (see supabase/security-hardening.sql).");
+    }
+    return admin;
   },
 
   async signOut() {
@@ -381,7 +411,7 @@ const CardStore = {
       const detail = String(error.message || "").toLowerCase();
       if (detail.includes("permission denied")) {
         throw new StorageError(
-          "The database refused the delete. In the Supabase SQL Editor, run supabase/fix-admin-delete.sql.",
+          "The database refused the delete. In the Supabase SQL Editor, run supabase/security-hardening.sql and add your account to public.card_admins.",
           error,
         );
       }
@@ -390,7 +420,7 @@ const CardStore = {
     if (!data || !data.length) {
       const email = session.user && session.user.email ? session.user.email : "your Admin email";
       throw new StorageError(
-        `The database kept this message. Signed in as ${email}. Run supabase/fix-admin-delete.sql, or lock the delete policy to that exact email.`,
+        `The database kept this message. Signed in as ${email}. Check that this account is listed in public.card_admins (see supabase/security-hardening.sql).`,
       );
     }
   },

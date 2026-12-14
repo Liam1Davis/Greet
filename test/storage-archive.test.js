@@ -99,7 +99,8 @@ async function run() {
 
   const sql = fs.readFileSync(path.join(root, "supabase/setup.sql"), "utf8");
   assert.match(sql, /enable row level security/i);
-  assert.match(sql, /anyone can read messages/);
+  assert.match(sql, /drop policy if exists "anyone can read messages"/);
+  assert.match(sql, /revoke select on table public\.messages from anon/);
   assert.match(sql, /anyone can add a message/);
   assert.match(sql, /voice-messages/);
   assert.match(sql, /rename column audio_key to audio_path/);
@@ -115,17 +116,38 @@ async function run() {
   assert.doesNotMatch(sql, /create or replace function public\.cleanup_orphan_audio/);
   assert.doesNotMatch(sql, /create or replace function public\.admin_reset_card/);
   assert.doesNotMatch(sql, /service_role/);
-  assert.match(sql, /authenticated can delete messages/);
-  assert.match(sql, /authenticated can delete voice messages/);
+  assert.match(sql, /card admin can delete messages/);
+  assert.match(sql, /card admin can delete voice messages/);
   assert.match(sql, /grant delete on table public.messages to authenticated/);
   assert.match(sql, /revoke delete on table public.messages from anon/);
   console.log("PASS setup.sql has RLS, authenticated admin delete, and no public wipe RPCs");
 
-  const adminSql = fs.readFileSync(path.join(root, "supabase/enable-admin-delete.sql"), "utf8");
-  assert.match(adminSql, /authenticated can delete messages/);
-  assert.match(adminSql, /voice-messages/);
-  assert.doesNotMatch(adminSql, /delete from public\.messages/i);
-  console.log("PASS enable-admin-delete.sql grants authenticated delete without wiping rows");
+  const hardening = fs.readFileSync(path.join(root, "supabase/security-hardening.sql"), "utf8");
+  assert.match(hardening, /create table if not exists public\.card_admins/);
+  assert.match(hardening, /function public\.is_card_admin\(\)/);
+  assert.match(hardening, /using \(public\.is_card_admin\(\)\)/);
+  assert.match(hardening, /bucket_id = 'voice-messages' and public\.is_card_admin\(\)/);
+  assert.match(hardening, /security_invoker = false/);
+  assert.match(hardening, /revoke select on table public\.messages from anon/);
+  assert.match(hardening, /interval '30 seconds'/);
+  assert.doesNotMatch(hardening, /interval '90 seconds'/);
+  assert.match(hardening, /char_length\(v_pin\) >= 10/);
+  assert.match(hardening, /v_recent_all >= 30/);
+  assert.match(hardening, /split_part\(audio_path, '\/', 2\) like message_id/);
+  assert.match(hardening, /trigger messages_limit_new/);
+  assert.match(hardening, /voice_upload_allowed\(\)/);
+  assert.match(hardening, /\) not valid;/);
+  assert.doesNotMatch(hardening, /delete from public\.messages/i);
+  assert.doesNotMatch(hardening, /service_role/);
+  // Nothing may leave delete open to every signed-in user.
+  assert.doesNotMatch(hardening, /for delete\s+to authenticated\s+using \(true\)/);
+  // setup.sql ends with the same hardening statements, so a fresh install is complete.
+  const hardeningBody = hardening.slice(hardening.indexOf("create extension if not exists pgcrypto;"));
+  assert.ok(sql.trimEnd().endsWith(hardeningBody.trimEnd()), "setup.sql must end with security-hardening.sql");
+  for (const old of ["enable-admin-delete.sql", "fix-admin-delete.sql", "restore-admin-delete-grant.sql"]) {
+    assert.ok(!fs.existsSync(path.join(root, "supabase", old)), `${old} reopened delete to any signed-in user`);
+  }
+  console.log("PASS security-hardening.sql limits Admin to card_admins and setup.sql includes it");
 
   const align = fs.readFileSync(path.join(root, "supabase/align-existing-messages.sql"), "utf8");
   assert.match(align, /NOT NULL DEFAULT 'Caveat'/);
@@ -140,19 +162,6 @@ async function run() {
   assert.match(migration, /grant delete on table public.messages to authenticated/);
   assert.doesNotMatch(migration, /delete from public\.messages/i);
   console.log("PASS migration drops unsafe RPCs without deleting messages");
-
-  const restoreGrant = fs.readFileSync(path.join(root, "supabase/restore-admin-delete-grant.sql"), "utf8");
-  assert.match(restoreGrant, /grant delete on table public.messages to authenticated/);
-  assert.doesNotMatch(restoreGrant, /delete from public\.messages/i);
-  assert.doesNotMatch(restoreGrant, /drop policy/i);
-  console.log("PASS restore-admin-delete-grant.sql restores GRANT DELETE without changing policies");
-
-  const fixDelete = fs.readFileSync(path.join(root, "supabase/fix-admin-delete.sql"), "utf8");
-  assert.match(fixDelete, /grant delete on table public.messages to authenticated/);
-  assert.match(fixDelete, /authenticated can delete messages/);
-  assert.match(fixDelete, /auth\.role\(\) = 'authenticated'/);
-  assert.doesNotMatch(fixDelete, /delete from public\.messages/i);
-  console.log("PASS fix-admin-delete.sql restores authenticated delete without wiping rows");
 
   const privateSql = fs.readFileSync(path.join(root, "supabase/private-voice.sql"), "utf8");
   assert.match(privateSql, /function public\.unlock_voice_message/);
@@ -302,6 +311,7 @@ async function run() {
   assert.strictEqual(privateRpc[0].args.sender_name, "Sam");
   assert.ok(String(privateRpc[0].args.audio_path).startsWith("private/"));
   assert.strictEqual(privateUploads[0], privateRpc[0].args.audio_path);
+  assert.ok(!String(privateRpc[0].args.audio_path).includes(privateRpc[0].args.message_id), "private file name is not the message id");
   assert.strictEqual(privateRpc[0].args.pin_hash, undefined);
   assert.strictEqual(privateSaved.isPrivate, true);
   assert.strictEqual(privateSaved.audioPath, undefined);
@@ -385,6 +395,10 @@ async function run() {
   adminWin.window.supabase = {
     createClient() {
       return {
+        rpc: async (fn) => {
+          assert.strictEqual(fn, "is_card_admin");
+          return { data: true, error: null };
+        },
         auth: {
           async getSession() {
             return { data: { session: { user: { id: "admin-1" } } }, error: null };
@@ -443,6 +457,69 @@ async function run() {
   assert.strictEqual(deleted.rows.length, 1);
   assert.strictEqual(deleted.rows[0], "msg-1");
   console.log("PASS admin remove deletes the voice object then the message row");
+
+  let signedOut = false;
+  const visitorWin = makeWindow();
+  visitorWin.window.LEAVING_CARD_SUPABASE = {
+    url: "https://example.supabase.co",
+    anonKey: "test-publishable-anon-key",
+  };
+  visitorWin.window.supabase = {
+    createClient() {
+      return {
+        rpc: async () => ({ data: false, error: null }),
+        auth: {
+          async getSession() {
+            return { data: { session: { user: { id: "stranger" } } }, error: null };
+          },
+          async signInWithPassword() {
+            return { data: { session: { user: { id: "stranger" } } }, error: null };
+          },
+          async signOut() {
+            signedOut = true;
+          },
+        },
+      };
+    },
+  };
+  loadScript("js/storage.js", visitorWin);
+  const visitorStore = visitorWin.window.LeavingCard.storage.CardStore;
+  let notAdmin = false;
+  try {
+    await visitorStore.signIn("someone@example.com", "pw");
+  } catch (err) {
+    notAdmin = /not a card Admin/.test(err.message);
+  }
+  assert.ok(notAdmin, "a signed-in account that is not in card_admins is refused");
+  assert.ok(signedOut, "a non-Admin account is signed out again");
+  assert.strictEqual(await visitorStore.getSession(), null, "a non-Admin session is treated as a visitor");
+  console.log("PASS only accounts in card_admins get Admin mode");
+
+  const textInserts = [];
+  const textWin = makeWindow();
+  textWin.window.LEAVING_CARD_SUPABASE = {
+    url: "https://example.supabase.co",
+    anonKey: "test-publishable-anon-key",
+  };
+  textWin.window.supabase = {
+    createClient() {
+      return {
+        from() {
+          return {
+            insert(row) {
+              textInserts.push(row);
+              return Promise.resolve({ error: null });
+            },
+          };
+        },
+      };
+    },
+  };
+  loadScript("js/storage.js", textWin);
+  const textSaved = await textWin.window.LeavingCard.storage.CardStore.addText({ name: "Lucy", text: "Good luck", font: "caveat" });
+  assert.match(textInserts[0].id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.strictEqual(textSaved.name, "Lucy");
+  console.log("PASS text insert sends a UUID and does not read the messages table back");
 
   console.log("All storage/archive tests passed");
 }
